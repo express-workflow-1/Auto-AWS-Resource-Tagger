@@ -1,0 +1,235 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Auto-tagger hub (central event bus, queue, Lambda). Deploy once, in the home Region.
+
+Parameters:
+  OrganizationId: {Type: String, AllowedPattern: "o-[a-z0-9]{10,32}"}
+  StaticTags: {Type: String, Default: '{"ManagedBy":"auto-tagger"}', Description: JSON object of extra tags}
+  DryRun: {Type: String, Default: "true", AllowedValues: ["true", "false"]}
+  AlarmEmail: {Type: String}
+  NotifyEmail: {Type: String, Default: "", Description: Email for tagging digests. Leave blank to turn off.}
+  SweepAccountIds: {Type: CommaDelimitedList, Default: "", Description: Account IDs to sweep. Blank turns the sweep off.}
+  SweepRegions: {Type: CommaDelimitedList, Default: "us-east-1"}
+  SweepSchedule: {Type: String, Default: "rate(7 days)"}
+  SweepTagKey: {Type: String, Default: ManagedBy, Description: Resources without this tag key are reported.}
+
+Conditions:
+  HasSweep: !Not [!Equals [!Join ["", !Ref SweepAccountIds], ""]]
+  HasNotifyEmail: !Not [!Equals [!Ref NotifyEmail, ""]]
+
+Resources:
+  Bus:
+    Type: AWS::Events::EventBus
+    Properties: {Name: auto-tagger}
+
+  BusPolicy:
+    Type: AWS::Events::EventBusPolicy
+    Properties:
+      EventBusName: !Ref Bus
+      StatementId: OrgForwardersOnly
+      Statement:
+        Effect: Allow
+        Principal: "*"
+        Action: events:PutEvents
+        Resource: !GetAtt Bus.Arn
+        Condition:
+          StringEquals: {"aws:PrincipalOrgID": !Ref OrganizationId}
+          ArnLike: {"aws:PrincipalArn": "arn:aws:iam::*:role/auto-tagger-forwarder-role"}
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties: {MessageRetentionPeriod: 1209600, SqsManagedSseEnabled: true}
+
+  Queue:
+    Type: AWS::SQS::Queue
+    Properties:
+      DelaySeconds: 60
+      VisibilityTimeout: 780
+      SqsManagedSseEnabled: true
+      RedrivePolicy: {deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn, maxReceiveCount: 5}
+
+  Rule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref Bus
+      EventPattern:
+        detail-type: ["AWS API Call via CloudTrail"]
+      Targets:
+        - {Id: queue, Arn: !GetAtt Queue.Arn}
+
+  QueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref Queue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt Queue.Arn
+            Condition:
+              ArnEquals: {"aws:SourceArn": !GetAtt Rule.Arn}
+
+  NotifyTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasNotifyEmail
+    Properties:
+      Subscription: [{Protocol: email, Endpoint: !Ref NotifyEmail}]
+
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: auto-tagger-processor
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaSQSQueueExecutionRole
+      Policies:
+        - PolicyName: assume-tagging-roles
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: "arn:aws:iam::*:role/auto-tagger-tagging-role"
+                Condition:
+                  StringEquals: {"aws:ResourceOrgID": !Ref OrganizationId}
+              - !If
+                - HasNotifyEmail
+                - {Effect: Allow, Action: sns:Publish, Resource: !Ref NotifyTopic}
+                - !Ref AWS::NoValue
+
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: handler.handler
+      Code: ../src
+      Role: !GetAtt FunctionRole.Arn
+      MemorySize: 256
+      Timeout: 120
+      Environment:
+        Variables:
+          STATIC_TAGS: !Ref StaticTags
+          DRY_RUN: !Ref DryRun
+          NOTIFY_TOPIC_ARN: !If [HasNotifyEmail, !Ref NotifyTopic, ""]
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Function}"
+      RetentionInDays: 30
+
+  Mapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt Queue.Arn
+      FunctionName: !Ref Function
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 60
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig: {MaximumConcurrency: 5}
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription: [{Protocol: email, Endpoint: !Ref AlarmEmail}]
+
+  DlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  ReportBucket:
+    Type: AWS::S3::Bucket
+    Condition: HasSweep
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      LifecycleConfiguration:
+        Rules: [{Id: expire, Status: Enabled, ExpirationInDays: 90}]
+
+  SweepRole:
+    Type: AWS::IAM::Role
+    Condition: HasSweep
+    Properties:
+      RoleName: auto-tagger-sweeper
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: sweep
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: "arn:aws:iam::*:role/auto-tagger-tagging-role"
+                Condition:
+                  StringEquals: {"aws:ResourceOrgID": !Ref OrganizationId}
+              - {Effect: Allow, Action: s3:PutObject, Resource: !Sub "${ReportBucket.Arn}/*"}
+              - {Effect: Allow, Action: sns:Publish, Resource: !If [HasNotifyEmail, !Ref NotifyTopic, !Ref AlarmTopic]}
+
+  SweepFunction:
+    Type: AWS::Lambda::Function
+    Condition: HasSweep
+    Properties:
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: sweep.handler
+      Code: ../src
+      Role: !GetAtt SweepRole.Arn
+      MemorySize: 512
+      Timeout: 900
+      Environment:
+        Variables:
+          ACCOUNT_IDS: !Join [",", !Ref SweepAccountIds]
+          REGIONS: !Join [",", !Ref SweepRegions]
+          SWEEP_TAG_KEY: !Ref SweepTagKey
+          REPORT_BUCKET: !Ref ReportBucket
+          REPORT_TOPIC_ARN: !If [HasNotifyEmail, !Ref NotifyTopic, !Ref AlarmTopic]
+
+  SweepLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasSweep
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${SweepFunction}"
+      RetentionInDays: 30
+
+  SweepScheduleRule:
+    Type: AWS::Events::Rule
+    Condition: HasSweep
+    Properties:
+      ScheduleExpression: !Ref SweepSchedule
+      Targets: [{Id: sweep, Arn: !GetAtt SweepFunction.Arn}]
+
+  SweepPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasSweep
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SweepFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SweepScheduleRule.Arn
+
+Outputs:
+  CentralBusArn: {Value: !GetAtt Bus.Arn}

@@ -1,0 +1,138 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Auto-tagger spoke (event forwarding and tagging role). Deploy to every account and governed Region.
+
+Parameters:
+  CentralBusArn: {Type: String}
+  HubAccountId: {Type: String, AllowedPattern: "[0-9]{12}"}
+  HomeRegion: {Type: String}
+
+Conditions:
+  IsHomeRegion: !Equals [!Ref "AWS::Region", !Ref HomeRegion]
+
+Resources:
+  ComputeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: auto-tagger-forward-compute
+      EventPattern:
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          errorCode: [{exists: false}]
+          eventSource: [ec2.amazonaws.com, lambda.amazonaws.com, ecs.amazonaws.com, eks.amazonaws.com, ecr.amazonaws.com, elasticloadbalancing.amazonaws.com]
+          eventName: [RunInstances, CreateVolume, CreateSnapshot, CreateImage, CreateVpc, CreateSubnet, CreateSecurityGroup, CreateInternetGateway, CreateNatGateway, CreateRouteTable, AllocateAddress, CreateFunction20150331, CreateCluster, CreateRepository, CreateLoadBalancer, CreateTargetGroup]
+      Targets:
+        - Id: central
+          Arn: !Ref CentralBusArn
+          RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/auto-tagger-forwarder-role"
+
+  DataRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: auto-tagger-forward-data
+      EventPattern:
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          errorCode: [{exists: false}]
+          eventSource: [s3.amazonaws.com, dynamodb.amazonaws.com, rds.amazonaws.com, elasticfilesystem.amazonaws.com]
+          eventName: [CreateBucket, CreateTable, CreateDBInstance, CreateDBCluster, CreateFileSystem]
+      Targets:
+        - Id: central
+          Arn: !Ref CentralBusArn
+          RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/auto-tagger-forwarder-role"
+
+  IntegrationRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: auto-tagger-forward-integration
+      EventPattern:
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          errorCode: [{exists: false}]
+          eventSource: [sqs.amazonaws.com, sns.amazonaws.com, logs.amazonaws.com, secretsmanager.amazonaws.com, kms.amazonaws.com]
+          eventName: [CreateQueue, CreateTopic, CreateLogGroup, CreateSecret, CreateKey]
+      Targets:
+        - Id: central
+          Arn: !Ref CentralBusArn
+          RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/auto-tagger-forwarder-role"
+
+  IdentityRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: auto-tagger-forward-identity
+      EventPattern:
+        detail-type: ["AWS API Call via CloudTrail"]
+        detail:
+          errorCode: [{exists: false}]
+          eventSource: [iam.amazonaws.com]
+          eventName: [CreateRole, CreateUser]
+      Targets:
+        - Id: central
+          Arn: !Ref CentralBusArn
+          RoleArn: !Sub "arn:aws:iam::${AWS::AccountId}:role/auto-tagger-forwarder-role"
+
+  ForwarderRole:
+    Type: AWS::IAM::Role
+    Condition: IsHomeRegion
+    Properties:
+      RoleName: auto-tagger-forwarder-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: events.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: put-central
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: events:PutEvents, Resource: !Ref CentralBusArn}
+
+  TaggingRole:
+    Type: AWS::IAM::Role
+    Condition: IsHomeRegion
+    Properties:
+      RoleName: auto-tagger-tagging-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {AWS: !Sub "arn:aws:iam::${HubAccountId}:root"}
+            Action: sts:AssumeRole
+            Condition:
+              ArnEquals:
+                "aws:PrincipalArn":
+                  - !Sub "arn:aws:iam::${HubAccountId}:role/auto-tagger-processor"
+                  - !Sub "arn:aws:iam::${HubAccountId}:role/auto-tagger-sweeper"
+      Policies:
+        - PolicyName: tag-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Resource: "*"
+                Action:
+                  - tag:GetResources
+                  - resource-explorer-2:Search
+                  - resource-explorer-2:GetView
+                  - tag:TagResources
+                  - ec2:DescribeInstances
+                  - ec2:DescribeTags
+                  - ec2:CreateTags
+                  - s3:GetBucketTagging
+                  - s3:PutBucketTagging
+                  - lambda:TagResource
+                  - dynamodb:TagResource
+                  - rds:AddTagsToResource
+                  - sqs:TagQueue
+                  - sns:TagResource
+                  - ecs:TagResource
+                  - ecr:TagResource
+                  - eks:TagResource
+                  - elasticloadbalancing:AddTags
+                  - logs:TagResource
+                  - secretsmanager:TagResource
+                  - kms:TagResource
+                  - elasticfilesystem:TagResource
+                  - iam:ListRoleTags
+                  - iam:ListUserTags
+                  - iam:TagRole
+                  - iam:TagUser
